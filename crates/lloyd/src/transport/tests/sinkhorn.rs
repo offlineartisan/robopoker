@@ -2,6 +2,7 @@ use super::super::sinkhorn::*;
 use super::super::*;
 use deuce::Street;
 use kicker::*;
+use monge::Coupling;
 
 impl Histogram {
     /// Build a Flop histogram from `(abstraction_index, count)` pairs.
@@ -103,4 +104,58 @@ fn cache_returns_same_value_as_fresh_computation() {
     Sinkhorn::clear();
     let cold = Sinkhorn::divergence(&mu, &nu, &metric);
     assert!((warm - cold).abs() < 1e-6, "warm={warm} cold={cold}");
+}
+
+/// Fast kernel scaling matches the log-domain fallback on both total cost and per-pair flows.
+#[test]
+fn kernel_matches_log_domain_reference() {
+    let metric = Metric::flop();
+    let mu = Histogram::flop(&[(0, 3), (5, 1), (12, 4), (19, 2), (24, 5)]);
+    let nu = Histogram::flop(&[(2, 2), (8, 5), (12, 1), (20, 3), (27, 4)]);
+
+    let fast = Sinkhorn::from((&mu, &nu, &metric)).minimize();
+    let mut reference = Sinkhorn::from((&mu, &nu, &metric));
+    reference.sinkhorn_log_domain();
+
+    assert!(
+        (fast.cost() - reference.cost()).abs() < 1e-5,
+        "cost mismatch: fast={} ref={}",
+        fast.cost(),
+        reference.cost()
+    );
+
+    let mut flow_sum = 0.0f32;
+    for x in mu.support() {
+        for y in nu.support() {
+            let fx = ClusterAbs::from(x);
+            let fy = ClusterAbs::from(y);
+            let ff = fast.flow(&fx, &fy);
+            let rf = reference.flow(&fx, &fy);
+            assert!(
+                (ff - rf).abs() < 1e-5,
+                "flow mismatch at ({x:?},{y:?}): {ff} vs {rf}"
+            );
+            flow_sum += ff;
+        }
+    }
+    assert!(
+        (fast.cost() - flow_sum).abs() < 1e-5,
+        "cached cost {} != flow sum {}",
+        fast.cost(),
+        flow_sum
+    );
+}
+
+/// Unnormalized large distances trigger the log-domain fallback cleanly without NaN/Inf.
+#[test]
+fn high_cost_metric_falls_back_cleanly() {
+    let mut metric = Metric::new(Street::Flop);
+    metric.set(Pair::new(Street::Flop, 0, 1), 3.0);
+    let mu = Histogram::flop(&[(0, 2), (1, 1)]);
+    let nu = Histogram::flop(&[(0, 1), (1, 2)]);
+    let cost = Sinkhorn::from((&mu, &nu, &metric)).minimize().cost();
+    assert!(
+        cost.is_finite() && cost > 0.0,
+        "expected finite positive cost, got {cost}"
+    );
 }
